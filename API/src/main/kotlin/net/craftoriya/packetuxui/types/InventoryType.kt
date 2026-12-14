@@ -1,6 +1,6 @@
 package net.craftoriya.packetuxui.types
 
-enum class InventoryType(slots: Int) {
+enum class InventoryType(val size: Int) {
     GENERIC9X1(9),
     GENERIC9X2(18),
     GENERIC9X3(27),
@@ -26,14 +26,33 @@ enum class InventoryType(slots: Int) {
     SMOKER(3),
     CARTOGRAPHY_TABLE(3),
     STONECUTTER(2),
-    CUSTOM9x7(63),
-    CUSTOM9x8(72),
-    CUSTOM9x9(81),
-    CUSTOM9x10(90)
-    ;
+    CUSTOM9X7(63),
+    CUSTOM9X8(72),
+    CUSTOM9X9(81),
+    CUSTOM9X10(90);
 
-    val size = slots
-    val lastIndex = slots - 1
+    val lastIndex: Int get() = size - 1
 
-    fun id() = if (ordinal < 24) ordinal else 5
+    /**
+     * Number of top container slots defined by Minecraft protocol for this window type.
+     * For [CUSTOM9X7]..[CUSTOM9X10], the protocol container is [GENERIC9X6] (54 slots),
+     * while the extra rows extend into the player's bottom inventory slots.
+     */
+    val baseSize: Int get() = if (isExtendedPlayerInventory) GENERIC9X6.size else size
+
+    /**
+     * True for extended menu types ([CUSTOM9X7]..[CUSTOM9X10]) that occupy 1..4 rows
+     * of the player's bottom inventory.
+     */
+    val isExtendedPlayerInventory: Boolean get() = ordinal >= CUSTOM9X7.ordinal
+
+    /**
+     * Number of player inventory slots (from the top of the player's 36-slot inventory)
+     * that are overridden by this menu type (0 for standard menus, 9/18/27/36 for CUSTOM9X7..10).
+     */
+    val overriddenPlayerSlots: Int get() = (size - baseSize).coerceAtLeast(0)
+
+    fun containsSlot(slot: Int): Boolean = slot in 0 until size
+
+    fun id(): Int = if (ordinal < 25) ordinal else GENERIC9X6.ordinal
 }

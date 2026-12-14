@@ -8,13 +8,14 @@ import org.bukkit.plugin.java.JavaPlugin
 
 class TestMenu : JavaPlugin() {
 
-
     override fun onLoad() {
-        PacketEvents.setAPI(SpigotPacketEventsBuilder.build(this))
+        if (PacketEvents.getAPI() == null) {
+            PacketEvents.setAPI(SpigotPacketEventsBuilder.build(this))
+        }
     }
 
     override fun onEnable() {
-        PacketUxUiAPI.init()
+        PacketUxUiAPI.init(this)
         val service = PacketUxUiAPI.getService()
         CommandListener(this, service)
     }
@@ -22,6 +23,4 @@ class TestMenu : JavaPlugin() {
     override fun onDisable() {
         PacketUxUiAPI.terminate()
     }
-
-
 }

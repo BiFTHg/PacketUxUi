@@ -1,31 +1,46 @@
 package net.craftoriya.packetuxui.menu
 
-import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerOpenWindow
-import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerWindowItems
-import net.craftoriya.packetuxui.dto.CooldownComponent
-import net.craftoriya.packetuxui.button.Button
+import net.craftoriya.packetuxui.cooldown.CooldownPolicy
+import net.craftoriya.packetuxui.session.MenuSession
+import net.craftoriya.packetuxui.types.ClickExecutionThread
 import net.craftoriya.packetuxui.types.InventoryType
 import net.kyori.adventure.text.Component
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ConcurrentMap
 
+/**
+ * Base class for all packet-driven menus.
+ *
+ * Subclasses implement [render] to populate a fresh [MenuCanvas] on open/redraw.
+ * For database-backed menus, override [onLoad] — it is automatically launched inside
+ * the [MenuSession]'s [kotlinx.coroutines.CoroutineScope] and cancelled if the player
+ * closes or switches menus before loading completes.
+ */
 abstract class Menu(
-    var name: Component,
+    open var title: Component,
     val type: InventoryType,
-    val cooldown: CooldownComponent = CooldownComponent()
+    val cooldown: CooldownPolicy = CooldownPolicy.NONE,
+    val allowPlayerInventory: Boolean = false,
+    val hidePlayerInventory: Boolean = type.isExtendedPlayerInventory,
+    val clickThread: ClickExecutionThread = ClickExecutionThread.MAIN_THREAD
 ) {
-    val buttons: ConcurrentMap<Int, Button> = ConcurrentHashMap()
-    val persistentButtons: ConcurrentMap<Int, Button> = ConcurrentHashMap()
-
-    @Volatile var contentPacket: WrapperPlayServerWindowItems? = null
-    @Volatile var menuPacket: WrapperPlayServerOpenWindow? = null
+    /**
+     * Populates [canvas] with the current menu buttons.
+     * Called under the session lock whenever the menu is opened or redrawn.
+     */
+    abstract fun render(canvas: MenuCanvas)
 
     /**
-     * Called by MenuService to (re)build the button map before
-     * sending packets. Subclasses override this to push their
-     * current page/tab state into [buttons].
+     * Called synchronously right after the initial open packets are sent.
      */
-    open fun render() {}
-}
+    open fun onOpen(session: MenuSession) {}
 
+    /**
+     * Optional async hook launched automatically in [session]'s coroutine scope after [onOpen].
+     * Automatically cancelled if the session is closed or replaced.
+     */
+    open suspend fun onLoad(session: MenuSession) {}
+
+    /**
+     * Called when the session closes (by player, server, menu switch, or disconnect).
+     */
+    open fun onClose(session: MenuSession) {}
+}

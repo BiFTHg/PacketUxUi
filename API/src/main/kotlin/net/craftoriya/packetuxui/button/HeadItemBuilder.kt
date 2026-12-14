@@ -1,45 +1,41 @@
 package net.craftoriya.packetuxui.button
 
 import com.github.retrooper.packetevents.protocol.component.ComponentTypes
-import com.github.retrooper.packetevents.protocol.component.builtin.item.ItemEnchantments
-import com.github.retrooper.packetevents.protocol.component.builtin.item.ItemLore
 import com.github.retrooper.packetevents.protocol.component.builtin.item.ItemProfile
 import com.github.retrooper.packetevents.protocol.item.ItemStack
 import com.github.retrooper.packetevents.protocol.item.type.ItemTypes
-import net.craftoriya.packetuxui.service.ItemBuilder
+import java.util.UUID
 
-class HeadItemBuilder: ItemBuilder() {
+class HeadItemBuilder : ItemBuilder() {
     var base64: String = ""
+    var profileName: String? = null
+    var profileUuid: UUID? = null
 
-    fun headTextureFromName(name: String): HeadItemBuilder {
-        println("Fetching head texture for name: $name")
+    init {
+        itemType = ItemTypes.PLAYER_HEAD
+    }
+
+    fun base64(texture: String): HeadItemBuilder {
+        this.base64 = texture
         return this
     }
 
-    fun headTextureFromUrl(url: String): HeadItemBuilder {
-        println("Fetching head texture from URL: $url")
+    fun profile(name: String? = null, uuid: UUID? = null): HeadItemBuilder {
+        this.profileName = name
+        this.profileUuid = uuid
         return this
     }
 
-    fun headTextureFromUuid(uuid: String): HeadItemBuilder {
-        println("Fetching head texture for UUID: $uuid")
-        return this
-    }
     override fun build(): ItemStack {
-        val item = ItemStack.builder()
-            .type(itemType)
-            .component(ComponentTypes.LORE, ItemLore(lore))
-            .amount(amount)
-            .component(ComponentTypes.ENCHANTMENTS, ItemEnchantments(enchantments, enchantVisibility))
-        cmd?.let { item.component(ComponentTypes.CUSTOM_MODEL_DATA, it) }
-        name?.let { item.component(ComponentTypes.ITEM_NAME, it) }
-
-        if (itemType == ItemTypes.PLAYER_HEAD) {
-            item.component(
-                ComponentTypes.PROFILE, ItemProfile(null, null, listOf(
-                ItemProfile.Property("textures", base64, null)))
-            )
+        val builder = buildBase()
+        if (itemType == ItemTypes.PLAYER_HEAD && (base64.isNotEmpty() || profileName != null || profileUuid != null)) {
+            val props = if (base64.isNotEmpty()) {
+                listOf(ItemProfile.Property("textures", base64, null))
+            } else {
+                emptyList()
+            }
+            builder.component(ComponentTypes.PROFILE, ItemProfile(profileName, profileUuid, props))
         }
-        return item.build()
+        return builder.build()
     }
 }

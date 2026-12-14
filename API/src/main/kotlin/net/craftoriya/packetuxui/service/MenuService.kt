@@ -3,354 +3,542 @@ package net.craftoriya.packetuxui.service
 import com.github.retrooper.packetevents.protocol.item.ItemStack
 import com.github.retrooper.packetevents.protocol.item.type.ItemTypes
 import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientClickWindow
-import com.github.retrooper.packetevents.wrapper.play.client.WrapperPlayClientClickWindow.WindowClickType
-import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerCloseWindow
-import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerOpenWindow
-import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerSetSlot
-import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerWindowItems
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import net.craftoriya.packetuxui.button.Button
-import net.craftoriya.packetuxui.common.PacketUtils.Companion.receivePacket
-import net.craftoriya.packetuxui.common.PacketUtils.Companion.sendPacket
-import net.craftoriya.packetuxui.dto.AccumulatedDrag
+import net.craftoriya.packetuxui.cooldown.CooldownDecision
+import net.craftoriya.packetuxui.cooldown.CooldownTracker
 import net.craftoriya.packetuxui.menu.Menu
-import net.craftoriya.packetuxui.types.ButtonType
+import net.craftoriya.packetuxui.protocol.ClickClassifier
+import net.craftoriya.packetuxui.protocol.InventorySnapshot
+import net.craftoriya.packetuxui.session.MenuSession
+import net.craftoriya.packetuxui.session.PacketTransport
+import net.craftoriya.packetuxui.session.WindowIdAllocator
+import net.craftoriya.packetuxui.types.ClickContext
 import net.craftoriya.packetuxui.types.ClickData
+import net.craftoriya.packetuxui.types.ClickExecutionThread
 import net.craftoriya.packetuxui.types.ClickType
-import net.craftoriya.packetuxui.types.ExecuteComponent
 import org.bukkit.entity.Player
-import java.util.*
+import java.util.Optional
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
-class MenuService {
-    private val viewers = ConcurrentHashMap<Player, Menu>()
-    private val carriedItem = ConcurrentHashMap<Player, ItemStack>()
-    private val accumulatedDrag = ConcurrentHashMap<Player, MutableList<AccumulatedDrag>>()
-
-    fun openMenu(player: Player, menu: Menu) {
-        menu.render()
-        menu.persistentButtons.clear() // fresh open = no persistent state carried over
-        menu.menuPacket = WrapperPlayServerOpenWindow(126, menu.type.id(), menu.name)
-
-        val items = MutableList(menu.type.size) { index ->
-            menu.buttons[index]?.item ?: ItemStack.EMPTY
-        }
-        menu.contentPacket = WrapperPlayServerWindowItems(126, 0, items, null)
-
-        viewers[player] = menu
-        player.sendPacket(menu.menuPacket!!)
-        player.sendPacket(menu.contentPacket!!)
-    }
-
-    /**
-     * Re-render the current menu for [player] and push a WindowItems packet.
-     * Called by paginated/tabbed menus after state changes.
-     */
-    fun redraw(player: Player) {
-        val menu = viewers[player] ?: return
-        menu.render()
-        menu.buttons.putAll(menu.persistentButtons) // restore after render wipes everything
-
-        val items = MutableList(menu.type.size) { index ->
-            menu.buttons[index]?.item ?: ItemStack.EMPTY
-        }
-        val packet = WrapperPlayServerWindowItems(126, 0, items, null)
-        menu.contentPacket = packet
-        player.sendPacket(packet)
-    }
+/**
+ * Central manager for all active packet menu sessions.
+ *
+ * All sessions are indexed by [UUID] (never by [Player] reference) to prevent memory leaks.
+ */
+class MenuService(
+    internal val transport: PacketTransport,
+    private val windowIdAllocator: WindowIdAllocator = WindowIdAllocator(),
+    val cooldownTracker: CooldownTracker = CooldownTracker(),
+    private val defaultDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val exceptionHandler: CoroutineExceptionHandler? = null,
+    private val maxNavigationDepth: Int = DEFAULT_MAX_NAVIGATION_DEPTH
+) {
+    private val sessionIdGenerator = AtomicLong(0L)
+    private val sessions = ConcurrentHashMap<UUID, MenuSession>()
+    private val navigationStacks = ConcurrentHashMap<UUID, ArrayDeque<Menu>>()
+    private val cachedMenus = ConcurrentHashMap<UUID, ConcurrentHashMap<String, Menu>>()
 
     /**
-     * Can be used for many reasons. Like updating name of menu.
+     * Opens [menu] for [player] as a fresh root menu, clearing any previous navigation
+     * back-stack and cancelling the previous session's coroutines.
      */
-    fun updateMenu(player: Player) {
-        val menu = viewers[player] ?: return
+    fun open(player: Player, menu: Menu): MenuSession {
+        val playerUuid = player.uniqueId
+        clearNavigationStack(playerUuid)
+        val newWindowId = windowIdAllocator.next(playerUuid)
+        val newSession = MenuSession(
+            sessionId = sessionIdGenerator.incrementAndGet(),
+            playerUuid = playerUuid,
+            menu = menu,
+            initialWindowId = newWindowId,
+            service = this,
+            transport = transport,
+            defaultDispatcher = defaultDispatcher,
+            exceptionHandler = exceptionHandler
+        )
 
-        val newMenuPacket = WrapperPlayServerOpenWindow(126, menu.type.id(), menu.name)
-        menu.menuPacket = newMenuPacket
+        val previous = sessions.put(playerUuid, newSession)
+        // Do NOT send CloseWindow for the previous session — OpenWindow(newWindowId) replaces it seamlessly
+        previous?.invalidate(sendClosePacket = false, syncPlayerInventory = false)
 
-        player.sendPacket(newMenuPacket)
-        player.sendPacket(menu.contentPacket ?: return)
-    }
-
-    fun closeMenu(player: Player) {
-        val wrapper = WrapperPlayServerCloseWindow()
-        player.sendPacket(wrapper)
-    }
-
-    fun onCloseMenu(player: Player) {
-        viewers.remove(player)
-        carriedItem.remove(player)
-        clearAccumulatedDrag(player)
-    }
-
-    fun handleClickInventory(player: Player, packet: WrapperPlayClientClickWindow) {
-        val menu = viewers[player] ?: error("Menu under player key not found.")
-        val clickData = getClickType(packet)
-
-        updateCarriedItem(player, packet.carriedItemStack, clickData.clickType)
-
-        if (clickData.clickType == ClickType.DRAG_END) {
-            handleDragEnd(player, menu)
-        }
-        player.receivePacket(createAdjustedClickPacket(packet, menu))
-    }
-
-    fun handleClickMenu(player: Player, clickData: ClickData, slot: Int) {
-        if (clickData.clickType == ClickType.DRAG_END) {
-            clearAccumulatedDrag(player)
-        }
-        val carriedItem = carriedItem[player]
-        val menu = viewers[player] ?: error("Menu under player key not found.")
-
-        val menuContentPacket = WrapperPlayServerWindowItems(126, 0, menu.contentPacket!!.items, carriedItem)
-
-        val button = menu.buttons[slot]
-        if (button == null) {
-            player.sendPacket(menuContentPacket)
-            return
-        }
-
-        val now = System.currentTimeMillis()
-        val cooldown = button.cooldown.combine(menu.cooldown)
-        val execute = if (!cooldown.isFreezeExpired(now)) {
-            null
-        } else if (!cooldown.isTimeExpired(now)) {
-            button.cooldown.resetFreeze()
-            button.cooldown.execute
-        } else {
-            button.cooldown.resetTime()
-            button.execute
-        }
-        player.sendPacket(menuContentPacket)
-        execute?.let {
-            it(
-                ExecuteComponent(
-                    player,
-                    clickData.buttonType,
-                    slot,
-                    menu,
-                    carriedItem
-                )
-            )
-        }
-    }
-
-    fun updateItem(player: Player, item: ItemStack, slot: Int) {
-        val menu = getMenu(player) ?: return
-        if (slot > menu.type.lastIndex) throw IllegalArgumentException("Slot out of range.")
-
-        menu.buttons[slot]?.let { existing ->
-            menu.buttons[slot] = existing.copy(item = item)
-        }
-
-        val items = menu.contentPacket!!.items.toMutableList()
-        items[slot] = item
-        menu.contentPacket = WrapperPlayServerWindowItems(126, 0, items, null)
-        player.sendPacket(WrapperPlayServerSetSlot(126, 0, slot, item))
-    }
-
-    fun updateItems(player: Player, newItems: Map<Int, ItemStack>) {
-        val menu = getMenu(player) ?: return
-        if (newItems.keys.any { it > menu.type.lastIndex }) throw IllegalArgumentException("Slot out of range.")
-
-        newItems.forEach { (slot, item) ->
-            menu.buttons[slot]?.let { existing ->
-                menu.buttons[slot] = existing.copy(item = item)
+        newSession.openInitial(player)
+        runCatching { menu.onOpen(newSession) }
+        newSession.scope.launch(defaultDispatcher) {
+            if (newSession.isActive) {
+                menu.onLoad(newSession)
             }
         }
+        return newSession
+    }
 
-        val items = menu.contentPacket!!.items.toMutableList()
-        newItems.forEach { (slot, item) -> items[slot] = item }
-        menu.contentPacket = WrapperPlayServerWindowItems(126, 0, items, null)
+    /**
+     * Opens [loadingMenu] immediately, runs [loader] inside the loading session's coroutine scope
+     * (e.g., to query a database), and transitions seamlessly to the returned [Menu] ONLY if the
+     * player has not closed the menu or switched to another menu in the meantime.
+     *
+     * @param timeoutMs Optional timeout in milliseconds for [loader]. If exceeded, [onTimeout]
+     * is invoked on the active loading session instead of hanging indefinitely.
+     */
+    fun openAsync(
+        player: Player,
+        loadingMenu: Menu,
+        timeoutMs: Long? = null,
+        onTimeout: (MenuSession.() -> Unit)? = null,
+        dispatcher: CoroutineDispatcher = defaultDispatcher,
+        loader: suspend MenuSession.() -> Menu?
+    ): MenuSession {
+        require(timeoutMs == null || timeoutMs > 0L) { "timeoutMs must be positive, got $timeoutMs" }
+        val loadingSession = open(player, loadingMenu)
+        loadingSession.launch(dispatcher) {
+            val loadedMenu = if (timeoutMs != null) {
+                try {
+                    withTimeout(timeoutMs) { loader() }
+                } catch (_: TimeoutCancellationException) {
+                    if (isActive) {
+                        onTimeout?.invoke(this)
+                    }
+                    return@launch
+                }
+            } else {
+                loader()
+            } ?: return@launch
 
-        for ((slot, item) in newItems) {
-            player.sendPacket(WrapperPlayServerSetSlot(126, 0, slot, item))
+            replaceMenu(loadedMenu)
+        }
+        return loadingSession
+    }
+
+    /**
+     * Atomically replaces [expectedSession] with [newMenu] if and only if [expectedSession]
+     * is still the active session for its player.
+     */
+    internal fun replaceSession(expectedSession: MenuSession, newMenu: Menu): MenuSession? {
+        if (!expectedSession.isActive) return null
+        val playerUuid = expectedSession.playerUuid
+        val player = transport.getPlayer(playerUuid) ?: return null
+
+        val newWindowId = windowIdAllocator.next(playerUuid)
+        val newSession = MenuSession(
+            sessionId = sessionIdGenerator.incrementAndGet(),
+            playerUuid = playerUuid,
+            menu = newMenu,
+            initialWindowId = newWindowId,
+            service = this,
+            transport = transport,
+            defaultDispatcher = defaultDispatcher,
+            exceptionHandler = exceptionHandler
+        )
+
+        val replaced = sessions.replace(playerUuid, expectedSession, newSession)
+        if (!replaced) {
+            newSession.invalidate(sendClosePacket = false, syncPlayerInventory = false)
+            return null
+        }
+
+        expectedSession.invalidate(sendClosePacket = false, syncPlayerInventory = false)
+        newSession.openInitial(player)
+        runCatching { newMenu.onOpen(newSession) }
+        newSession.scope.launch(defaultDispatcher) {
+            if (newSession.isActive) {
+                newMenu.onLoad(newSession)
+            }
+        }
+        return newSession
+    }
+
+    internal fun pushMenu(currentSession: MenuSession, childMenu: Menu): MenuSession? {
+        if (!currentSession.isActive) return null
+        val playerUuid = currentSession.playerUuid
+        val stack = navigationStacks.computeIfAbsent(playerUuid) { ArrayDeque() }
+        synchronized(stack) {
+            // Avoid cycles: if childMenu is already in the stack, trim back to it
+            val existingIndex = stack.indexOfFirst { it === childMenu }
+            if (existingIndex >= 0) {
+                while (stack.size > existingIndex) {
+                    stack.removeLast()
+                }
+            } else {
+                stack.addLast(currentSession.menu)
+                while (stack.size > maxNavigationDepth) {
+                    stack.removeFirst()
+                }
+            }
+        }
+        val replaced = replaceSession(currentSession, childMenu)
+        if (replaced == null) {
+            synchronized(stack) {
+                if (stack.lastOrNull() === currentSession.menu) {
+                    stack.removeLast()
+                }
+            }
+        }
+        return replaced
+    }
+
+    internal fun goBack(currentSession: MenuSession): MenuSession? {
+        if (!currentSession.isActive) return null
+        val stack = navigationStacks[currentSession.playerUuid] ?: return null
+        val previousMenu = synchronized(stack) {
+            if (stack.isEmpty()) null else stack.removeLast()
+        } ?: return null
+        return replaceSession(currentSession, previousMenu)
+    }
+
+    internal fun canGoBack(playerUuid: UUID): Boolean {
+        val stack = navigationStacks[playerUuid] ?: return false
+        return synchronized(stack) { stack.isNotEmpty() }
+    }
+
+    internal fun navigationDepth(playerUuid: UUID): Int {
+        val stack = navigationStacks[playerUuid] ?: return 0
+        return synchronized(stack) { stack.size }
+    }
+
+    internal fun getCachedMenu(playerUuid: UUID, key: String): Menu? =
+        cachedMenus[playerUuid]?.get(key)
+
+    internal fun cacheMenu(playerUuid: UUID, key: String, menu: Menu) {
+        cachedMenus.computeIfAbsent(playerUuid) { ConcurrentHashMap() }[key] = menu
+    }
+
+    internal fun invalidateCachedMenu(playerUuid: UUID, key: String) {
+        cachedMenus[playerUuid]?.remove(key)
+    }
+
+    internal fun clearCachedMenus(playerUuid: UUID) {
+        cachedMenus.remove(playerUuid)
+    }
+
+    internal fun pushMenuCached(
+        currentSession: MenuSession,
+        key: String,
+        loadingMenu: Menu,
+        timeoutMs: Long,
+        onTimeout: ((MenuSession) -> Unit)?,
+        onCachedHit: ((Menu) -> Unit)?,
+        loader: suspend MenuSession.() -> Menu
+    ): MenuSession? {
+        if (!currentSession.isActive) return null
+        val playerUuid = currentSession.playerUuid
+        val cached = getCachedMenu(playerUuid, key)
+        if (cached != null) {
+            onCachedHit?.invoke(cached)
+            return pushMenu(currentSession, cached)
+        }
+
+        val loadingSession = pushMenu(currentSession, loadingMenu) ?: return null
+        loadingSession.launch(defaultDispatcher) {
+            val loadedMenu = try {
+                if (timeoutMs > 0) {
+                    withTimeout(timeoutMs) { loader(loadingSession) }
+                } else {
+                    loader(loadingSession)
+                }
+            } catch (_: TimeoutCancellationException) {
+                if (loadingSession.isActive) {
+                    onTimeout?.invoke(loadingSession)
+                }
+                return@launch
+            }
+
+            if (loadingSession.isActive) {
+                cacheMenu(playerUuid, key, loadedMenu)
+                loadingSession.replaceMenu(loadedMenu)
+            }
+        }
+        return loadingSession
+    }
+
+    private fun clearNavigationStack(playerUuid: UUID) {
+        navigationStacks.remove(playerUuid)
+        cachedMenus.remove(playerUuid)
+    }
+
+    fun getSession(player: Player): MenuSession? = getSession(player.uniqueId)
+
+    fun getSession(playerUuid: UUID): MenuSession? = sessions[playerUuid]?.takeIf { it.isActive }
+
+    fun getMenu(player: Player): Menu? = getSession(player)?.menu
+
+    fun close(player: Player) {
+        val session = sessions[player.uniqueId] ?: return
+        closeSession(session, sendClosePacket = true, syncPlayerInventory = true)
+    }
+
+    fun closeAll() {
+        val snapshot = sessions.values.toList()
+        for (session in snapshot) {
+            closeSession(session, sendClosePacket = true, syncPlayerInventory = true)
+        }
+        sessions.clear()
+    }
+
+    internal fun allocateWindowId(playerUuid: UUID): Int = windowIdAllocator.next(playerUuid)
+
+    internal fun closeSession(
+        session: MenuSession,
+        sendClosePacket: Boolean,
+        syncPlayerInventory: Boolean
+    ) {
+        if (sessions.remove(session.playerUuid, session)) {
+            clearNavigationStack(session.playerUuid)
+        }
+        session.invalidate(sendClosePacket = sendClosePacket, syncPlayerInventory = syncPlayerInventory)
+    }
+
+    /**
+     * Called when the client sends `CLOSE_WINDOW`. Only closes the session if [windowId]
+     * matches the currently active session's `windowId` (ignoring stale close packets).
+     */
+    internal fun onClientCloseWindow(playerUuid: UUID, windowId: Int) {
+        val session = sessions[playerUuid] ?: return
+        if (session.windowId != windowId) return
+        closeSession(session, sendClosePacket = false, syncPlayerInventory = true)
+    }
+
+    /**
+     * Called when the server/another plugin opens or closes a container window, or the player
+     * quits / dies / changes worlds.
+     */
+    internal fun onExternalClose(playerUuid: UUID, clearPlayerState: Boolean = false) {
+        val session = sessions.remove(playerUuid)
+        clearNavigationStack(playerUuid)
+        val shouldRestoreInventory = !clearPlayerState &&
+            session != null &&
+            (session.menu.hidePlayerInventory || session.menu.type.isExtendedPlayerInventory)
+        session?.invalidate(sendClosePacket = false, syncPlayerInventory = shouldRestoreInventory)
+        if (clearPlayerState) {
+            windowIdAllocator.clear(playerUuid)
+            cooldownTracker.clearPlayer(playerUuid)
         }
     }
 
-    fun updateButton(player: Player, newButton: Button, slot: Int) {
-        val menu = getMenu(player) ?: return
-        if (slot > menu.type.lastIndex) throw IllegalArgumentException("Slot out of range.")
-
-        menu.buttons[slot] = newButton
-        menu.persistentButtons[slot] = newButton
-        val items = menu.contentPacket!!.items.toMutableList()
-        items[slot] = newButton.item
-        menu.contentPacket = WrapperPlayServerWindowItems(126, 0, items, null)
-
-        player.sendPacket(WrapperPlayServerSetSlot(126, 0, slot, newButton.item))
-    }
-
-    fun updateButtons(player: Player, newButtons: Map<Int, Button>) {
-        val menu = getMenu(player) ?: return
-        if (newButtons.any { (slot, _) -> slot > menu.type.lastIndex }) {
-            throw IllegalArgumentException("Slot out of range.")
+    internal fun handleClientClick(player: Player, packet: WrapperPlayClientClickWindow): Boolean {
+        val session = sessions[player.uniqueId] ?: return false
+        if (!session.isActive || packet.windowId != session.windowId) {
+            return false
         }
 
-        menu.buttons.clear()
-        menu.buttons.putAll(newButtons)
-        menu.buttons.putAll(menu.persistentButtons)
+        val menu = session.menu
+        val clickData = ClickClassifier.classify(packet)
 
-        val items = MutableList(menu.type.size) { index ->
-            menu.buttons[index]?.item ?: ItemStack.EMPTY
+        // When player bottom inventory interaction is disabled (default),
+        // intercept ALL clicks in this window cleanly and resync full container state.
+        if (!menu.allowPlayerInventory) {
+            if (clickData.clickType == ClickType.DRAG_START || clickData.clickType == ClickType.DRAG_ADD) {
+                return true
+            }
+            val slot = packet.slot
+            session.resync()
+            if (menu.type.containsSlot(slot)) {
+                dispatchButtonClick(session, player, clickData, slot)
+            }
+            return true
         }
-        val packet = WrapperPlayServerWindowItems(126, 0, items, null)
-        menu.contentPacket = packet
-        player.sendPacket(packet)
+
+        // Player bottom inventory interaction is explicitly enabled
+        if (clickData.clickType == ClickType.DRAG_START || clickData.clickType == ClickType.DRAG_ADD) {
+            session.addDrag(packet, clickData.clickType)
+            return true
+        }
+
+        if (isMenuClick(packet, clickData.clickType, menu)) {
+            if (clickData.clickType == ClickType.DRAG_END) {
+                session.clearDrags()
+            }
+            session.resync()
+            if (menu.type.containsSlot(packet.slot)) {
+                dispatchButtonClick(session, player, clickData, packet.slot)
+            }
+        } else {
+            forwardBottomInventoryClick(session, player, packet, clickData)
+        }
+        return true
     }
 
-    fun getMenu(player: Player): Menu? = viewers[player]
-
-
-    fun shouldIgnore(id: Int, player: Player): Boolean = id != 126 || !viewers.containsKey(player)
-
-    fun isMenuClick(
-        wrapper: WrapperPlayClientClickWindow,
+    private fun isMenuClick(
+        packet: WrapperPlayClientClickWindow,
         clickType: ClickType,
-        player: Player
+        menu: Menu
     ): Boolean {
-        val menu = viewers[player] ?: error("Menu under player key not found.")
-        val slotRange = 0..menu.type.lastIndex
-
+        val type = menu.type
         return when (clickType) {
             ClickType.SHIFT_CLICK -> true
-            in listOf(ClickType.PICKUP, ClickType.PLACE) -> wrapper.slot in slotRange
+            ClickType.PICKUP, ClickType.PLACE, ClickType.SWAP, ClickType.CLONE, ClickType.THROW ->
+                type.containsSlot(packet.slot)
             ClickType.DRAG_END, ClickType.PICKUP_ALL ->
-                wrapper.slot in slotRange || wrapper.slots.orElse(emptyMap()).keys.any { it in slotRange }
-
+                type.containsSlot(packet.slot) ||
+                    packet.slots.orElse(emptyMap()).keys.any { type.containsSlot(it) }
             else -> false
         }
     }
 
-    fun getClickType(packet: WrapperPlayClientClickWindow): ClickData {
-        return when (packet.windowClickType) {
-            WindowClickType.PICKUP -> {
-                val carriedItem = packet.carriedItemStack
-                val isCarriedItemExist =
-                    carriedItem != null && carriedItem != ItemStack.EMPTY && carriedItem.type != ItemTypes.AIR
-                when (packet.button) {
-                    0 -> ClickData(ButtonType.LEFT, if (isCarriedItemExist) ClickType.PICKUP else ClickType.PLACE)
-                    else -> ClickData(
-                        ButtonType.RIGHT,
-                        if (isCarriedItemExist) ClickType.PLACE else ClickType.PICKUP
-                    )
-                }
-            }
-
-            WindowClickType.QUICK_MOVE -> {
-                if (packet.button == 0) {
-                    ClickData(ButtonType.SHIFT_LEFT, ClickType.SHIFT_CLICK)
-                } else {
-                    ClickData(ButtonType.SHIFT_RIGHT, ClickType.SHIFT_CLICK)
-                }
-            }
-
-            WindowClickType.SWAP -> {
-                when (packet.button) {
-                    in 0..8 -> ClickData(ButtonType.entries[9 + packet.button], ClickType.PICKUP)
-                    40 -> ClickData(ButtonType.F, ClickType.PICKUP)
-                    else -> ClickData(ButtonType.LEFT, ClickType.PLACE)
-                }
-            }
-
-            WindowClickType.CLONE -> {
-                ClickData(ButtonType.MIDDLE, ClickType.PICKUP)
-            }
-
-            WindowClickType.THROW -> {
-                if (packet.button == 0) {
-                    ClickData(ButtonType.DROP, ClickType.PICKUP)
-                } else {
-                    ClickData(ButtonType.CTRL_DROP, ClickType.PICKUP)
-                }
-            }
-
-            WindowClickType.QUICK_CRAFT -> {
-                when (packet.button) {
-                    0 -> ClickData(ButtonType.LEFT, ClickType.DRAG_START)
-                    4 -> ClickData(ButtonType.RIGHT, ClickType.DRAG_START)
-                    8 -> ClickData(ButtonType.MIDDLE, ClickType.DRAG_START)
-
-                    1 -> ClickData(ButtonType.LEFT, ClickType.DRAG_ADD)
-                    5 -> ClickData(ButtonType.RIGHT, ClickType.DRAG_ADD)
-                    9 -> ClickData(ButtonType.MIDDLE, ClickType.DRAG_ADD)
-
-                    2 -> ClickData(ButtonType.LEFT, ClickType.DRAG_END)
-                    6 -> ClickData(ButtonType.RIGHT, ClickType.DRAG_END)
-                    10 -> ClickData(ButtonType.MIDDLE, ClickType.DRAG_END)
-
-                    else -> ClickData(ButtonType.LEFT, ClickType.UNDEFINED)
-                }
-            }
-
-            WindowClickType.PICKUP_ALL -> {
-                ClickData(ButtonType.DOUBLE_CLICK, ClickType.PICKUP_ALL)
-            }
-
-            else -> {
-                ClickData(ButtonType.LEFT, ClickType.UNDEFINED)
-            }
-        }
-    }
-
-
-    fun accumulateDrag(player: Player, packet: WrapperPlayClientClickWindow, type: ClickType) {
-        accumulatedDrag.getOrPut(player) { mutableListOf() }.add(AccumulatedDrag(packet, type))
-    }
-
-    private fun handleDragEnd(player: Player, menu: Menu) {
-        accumulatedDrag[player]?.forEach { drag ->
-            val packet = if (drag.type == ClickType.DRAG_START) {
-                createDragPacket(drag.packet, 0)
-            } else {
-                createDragPacket(drag.packet, -menu.type.size + 9)
-            }
-            player.receivePacket(packet)
-        }
-        clearAccumulatedDrag(player)
-    }
-
-    private fun createDragPacket(
-        originalPacket: WrapperPlayClientClickWindow,
-        slotOffset: Int
-    ): WrapperPlayClientClickWindow {
-        return WrapperPlayClientClickWindow(
-            0, originalPacket.stateId, originalPacket.slot + slotOffset, originalPacket.button,
-            originalPacket.actionNumber, originalPacket.windowClickType,
-            Optional.of(mutableMapOf()), originalPacket.carriedItemStack
-        )
-    }
-
-    fun clearAccumulatedDrag(player: Player) {
-        accumulatedDrag[player]?.clear()
-    }
-
-    private fun createAdjustedClickPacket(
+    private fun forwardBottomInventoryClick(
+        session: MenuSession,
+        player: Player,
         packet: WrapperPlayClientClickWindow,
-        menu: Menu
-    ): WrapperPlayClientClickWindow {
-        val slotOffset = if (packet.slot != -999) packet.slot - menu.type.size + 9 else -999
-        val adjustedSlots = packet.slots.orElse(emptyMap()).mapKeys { (slot, _) ->
-            slot - menu.type.size + 9
+        clickData: ClickData
+    ) {
+        updateCarriedItem(session, packet.carriedItemStack, clickData.clickType)
+
+        if (clickData.clickType == ClickType.DRAG_END) {
+            val baseSize = session.menu.type.baseSize
+            for (drag in session.drainDrags()) {
+                val adjustedSlot = if (drag.clickType == ClickType.DRAG_START) {
+                    drag.packet.slot
+                } else {
+                    InventorySnapshot.mapMenuSlotToPlayerWindowSlot(drag.packet.slot, baseSize)
+                }
+                val dragPacket = WrapperPlayClientClickWindow(
+                    0,
+                    drag.packet.stateId,
+                    adjustedSlot,
+                    drag.packet.button,
+                    drag.packet.actionNumber,
+                    drag.packet.windowClickType,
+                    Optional.of(mutableMapOf()),
+                    drag.packet.carriedItemStack
+                )
+                transport.receivePacketSilently(player, dragPacket)
+            }
         }
 
-        return WrapperPlayClientClickWindow(
-            0, packet.stateId, slotOffset, packet.button,
-            packet.actionNumber, packet.windowClickType,
-            Optional.of(adjustedSlots), packet.carriedItemStack
+        val baseSize = session.menu.type.baseSize
+        val adjustedSlot = if (packet.slot == -999) {
+            -999
+        } else {
+            InventorySnapshot.mapMenuSlotToPlayerWindowSlot(packet.slot, baseSize)
+        }
+        val adjustedSlots = HashMap<Int, ItemStack>()
+        for ((slot, item) in packet.slots.orElse(emptyMap())) {
+            val mapped = InventorySnapshot.mapMenuSlotToPlayerWindowSlot(slot, baseSize)
+            if (mapped >= 0) {
+                adjustedSlots[mapped] = item
+            }
+        }
+
+        val adjusted = WrapperPlayClientClickWindow(
+            0,
+            packet.stateId,
+            adjustedSlot,
+            packet.button,
+            packet.actionNumber,
+            packet.windowClickType,
+            Optional.of(adjustedSlots),
+            packet.carriedItemStack
         )
+        transport.receivePacketSilently(player, adjusted)
     }
 
-    private fun updateCarriedItem(player: Player, carriedItemStack: ItemStack?, clickType: ClickType) {
-        if (carriedItemStack == null || carriedItemStack.type == ItemTypes.AIR) {
-            carriedItem.remove(player)
+    private fun updateCarriedItem(session: MenuSession, item: ItemStack?, clickType: ClickType) {
+        if (item == null || item === ItemStack.EMPTY || item.isEmpty || item.type == ItemTypes.AIR) {
+            session.carriedItem = null
             return
         }
         when (clickType) {
             ClickType.PICKUP, ClickType.PICKUP_ALL, ClickType.DRAG_START, ClickType.DRAG_END -> {
-                carriedItem[player] = carriedItemStack
+                session.carriedItem = item
             }
-
-            else -> carriedItem.remove(player)
+            else -> session.carriedItem = null
         }
+    }
+
+    private fun dispatchButtonClick(
+        session: MenuSession,
+        player: Player,
+        clickData: ClickData,
+        slot: Int
+    ) {
+        val button = session.getButton(slot) ?: return
+        if (!button.hasAction && !button.cooldown.isEnabled && !session.menu.cooldown.isEnabled) {
+            return
+        }
+
+        val decision = cooldownTracker.checkAndRecord(
+            playerUuid = player.uniqueId,
+            menuKey = session.menu,
+            menuPolicy = session.menu.cooldown,
+            buttonKey = button,
+            buttonPolicy = button.cooldown
+        )
+
+        val context = ClickContext(
+            session = session,
+            player = player,
+            buttonType = clickData.buttonType,
+            clickType = clickData.clickType,
+            slot = slot,
+            menu = session.menu,
+            carriedItem = session.carriedItem
+        )
+
+        when (decision) {
+            CooldownDecision.Frozen -> return
+            is CooldownDecision.Reject -> {
+                val callback = decision.callback ?: return
+                runHandlerOnThread(session, button.executionThread ?: session.menu.clickThread) {
+                    callback(context)
+                }
+            }
+            CooldownDecision.Allow -> {
+                executeButtonActions(session, player, button, context)
+            }
+        }
+    }
+
+    private fun executeButtonActions(
+        session: MenuSession,
+        player: Player,
+        button: Button,
+        context: ClickContext
+    ) {
+        button.onClick?.let { handler ->
+            runHandlerOnThread(session, button.executionThread ?: session.menu.clickThread) {
+                handler(context)
+            }
+        }
+        button.onSuspendClick?.let { suspendHandler ->
+            session.scope.launch(defaultDispatcher) {
+                if (session.isActive) {
+                    context.suspendHandler()
+                }
+            }
+        }
+        for (cmd in button.consoleCommands) {
+            transport.dispatchConsoleCommand(cmd.replace("%player%", player.name))
+        }
+        for (cmd in button.playerCommands) {
+            transport.dispatchPlayerCommand(player, cmd.replace("%player%", player.name))
+        }
+    }
+
+    private fun runHandlerOnThread(
+        session: MenuSession,
+        thread: ClickExecutionThread,
+        action: () -> Unit
+    ) {
+        when (thread) {
+            ClickExecutionThread.MAIN_THREAD -> transport.runOnMainThread {
+                if (session.isActive) action()
+            }
+            ClickExecutionThread.ASYNC -> session.scope.launch(defaultDispatcher) {
+                if (session.isActive) action()
+            }
+            ClickExecutionThread.NETTY -> {
+                if (session.isActive) action()
+            }
+        }
+    }
+
+    companion object {
+        const val DEFAULT_MAX_NAVIGATION_DEPTH = 10
     }
 }
